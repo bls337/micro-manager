@@ -15,7 +15,7 @@
 
    <dependencies defaultconf="compile">
       <dependency conf="build->master" org="ant-contrib" name="ant-contrib" rev="1.0b3"/>
-      <dependency conf="test" org="junit" name="junit" rev="4.11"/>
+      <dependency conf="test" org="junit" name="junit" rev="4.13.2"/>
       <dependency conf="imagej" org="net.imagej" name="ij" rev="1.53c"/>
       <dependency conf="test" org="org.msgpack" name="msgpack" rev="0.6.12"/>
 
