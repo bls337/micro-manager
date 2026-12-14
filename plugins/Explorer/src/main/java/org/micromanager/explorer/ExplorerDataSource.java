@@ -78,7 +78,7 @@ public class ExplorerDataSource implements TiledDataViewerDataSource, TiledDataV
    // When true, tile selection and acquisition are disabled (opened dataset, not live explore).
    private volatile boolean readOnly_ = false;
 
-   // Cache for getImageKeys() — invalidated by ExplorerManager after putImageMultiRes.
+   // Cache for getImageKeys() - invalidated by ExplorerManager after putImageMultiRes.
    private volatile Set<HashMap<String, Object>> imageKeysCache_ = null;
 
    // Lazily built from XPositionPix/YPositionPix tags; empty map = no position tags present.
@@ -99,7 +99,7 @@ public class ExplorerDataSource implements TiledDataViewerDataSource, TiledDataV
    private int tileWidth_ = -1;
    private int tileHeight_ = -1;
 
-   // Vessel outline — set by ExplorerManager when anchor is confirmed; null = not set.
+   // Vessel outline - set by ExplorerManager when anchor is confirmed; null = not set.
    private VesselType vesselType_ = null;
    // Exact pixel-space shapes (may be rotated/flipped relative to the canvas axes).
    private Shape vesselOutlinePx_ = null;
@@ -189,7 +189,7 @@ public class ExplorerDataSource implements TiledDataViewerDataSource, TiledDataV
             continue;
          }
          if (!ti.tags.has("XPositionPix") || !ti.tags.has("YPositionPix")) {
-            // This tile has no position tag — dataset does not use per-tile positioning.
+            // This tile has no position tag - dataset does not use per-tile positioning.
             tilePositions_ = new LinkedHashMap<>();
             return;
          }
@@ -529,7 +529,8 @@ public class ExplorerDataSource implements TiledDataViewerDataSource, TiledDataV
          double overlapPercent = manager_.getOverlapPercentage();
          int overlapPixels = (int) Math.round(tileWidth_ * overlapPercent / 100.0);
          double effectiveTileWidth = tileWidth_ - overlapPixels;
-         double effectiveTileHeight = tileHeight_ - overlapPixels;
+         double effectiveTileHeight = tileHeight_
+               - (int) Math.round(tileHeight_ * overlapPercent / 100.0);
          int stageRow = (int) Math.floor(stagePixel.y / effectiveTileHeight);
          int stageCol = (int) Math.floor(stagePixel.x / effectiveTileWidth);
          closestCorner = findClosestCorner(stageRow, stageCol, minRow, maxRow, minCol, maxCol);
@@ -605,7 +606,7 @@ public class ExplorerDataSource implements TiledDataViewerDataSource, TiledDataV
       }
       buildTilePositions();
       if (tilePositions_.isEmpty()) {
-         return null; // No position tags → unbounded explore mode.
+         return null; // No position tags -> unbounded explore mode.
       }
       int xMin = Integer.MAX_VALUE;
       int yMin = Integer.MAX_VALUE;
@@ -715,7 +716,11 @@ public class ExplorerDataSource implements TiledDataViewerDataSource, TiledDataV
       }
       try {
          for (HashMap<String, Object> storedAxes : storage_.getAxesSet()) {
-            return storage_.getEssentialImageMetadata(storedAxes).bitDepth;
+            org.micromanager.ndtiffstorage.EssentialImageMetadata meta =
+                  storage_.getEssentialImageMetadata(storedAxes);
+            if (meta != null) {
+               return meta.bitDepth;
+            }
          }
       } catch (Exception e) {
          // Fallback
@@ -983,7 +988,7 @@ public class ExplorerDataSource implements TiledDataViewerDataSource, TiledDataV
          }
       } else if (javax.swing.SwingUtilities.isLeftMouseButton(e)) {
          // Left-drag pans the view. Note: panning intentionally does NOT clear any
-         // existing tile selection — a tentative single-tile selection set by a prior
+         // existing tile selection - a tentative single-tile selection set by a prior
          // right-press is left in place so the user can pan and then keep selecting.
          if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
             isLeftDragging_ = true;
@@ -1060,7 +1065,8 @@ public class ExplorerDataSource implements TiledDataViewerDataSource, TiledDataV
       double overlapPercent = manager_.getOverlapPercentage();
       int overlapPixels = (int) Math.round(tileWidth_ * overlapPercent / 100.0);
       double effectiveTileWidth = tileWidth_ - overlapPixels;
-      double effectiveTileHeight = tileHeight_ - overlapPixels;
+      double effectiveTileHeight = tileHeight_
+            - (int) Math.round(tileHeight_ * overlapPercent / 100.0);
 
       int col = (int) Math.floor(fullResX / effectiveTileWidth);
       int row = (int) Math.floor(fullResY / effectiveTileHeight);
@@ -1104,7 +1110,8 @@ public class ExplorerDataSource implements TiledDataViewerDataSource, TiledDataV
          double overlapPercent = manager_.getOverlapPercentage();
          int overlapPixels = (int) Math.round(tileWidth_ * overlapPercent / 100.0);
          double effectiveTileWidth = tileWidth_ - overlapPixels;
-         double effectiveTileHeight = tileHeight_ - overlapPixels;
+         double effectiveTileHeight = tileHeight_
+               - (int) Math.round(tileHeight_ * overlapPercent / 100.0);
          for (String key : pendingTiles_) {
             String[] parts = key.split(",");
             int row = Integer.parseInt(parts[0]);
@@ -1139,7 +1146,8 @@ public class ExplorerDataSource implements TiledDataViewerDataSource, TiledDataV
          double overlapPercent = manager_.getOverlapPercentage();
          int overlapPixels = (int) Math.round(tileWidth_ * overlapPercent / 100.0);
          double effectiveTileWidth = tileWidth_ - overlapPixels;
-         double effectiveTileHeight = tileHeight_ - overlapPixels;
+         double effectiveTileHeight = tileHeight_
+               - (int) Math.round(tileHeight_ * overlapPercent / 100.0);
 
          for (int row = minRow; row <= maxRow; row++) {
             for (int col = minCol; col <= maxCol; col++) {
@@ -1177,7 +1185,7 @@ public class ExplorerDataSource implements TiledDataViewerDataSource, TiledDataV
                   : "Left-click to acquire " + tileCount + " tile(s)";
          }
          TextRoi textRoi = new TextRoi(textX - 100, textY - 20, instructions);
-         textRoi.setStrokeColor(Color.WHITE);
+         textRoi.setStrokeColor(!readOnly_ && settingsMismatch_ ? Color.RED : Color.WHITE);
          overlay.add(textRoi);
 
          String boundsText = "Selection: rows " + minRow + "-" + maxRow
@@ -1187,32 +1195,7 @@ public class ExplorerDataSource implements TiledDataViewerDataSource, TiledDataV
          overlay.add(boundsRoi);
       }
 
-      // Red rectangle showing the current stage FOV position.
-      // Size scales with the current pixel size relative to the session pixel size,
-      // so the rectangle reflects the physical area the camera sees on the tile grid.
-      Point2D.Double stagePixel = stagePositionPixel_;
-      if (stagePixel != null && tileWidth_ > 0 && tileHeight_ > 0) {
-         double overlapPct = manager_.getOverlapPercentage();
-         int overlapPxX = (int) Math.round(tileWidth_  * overlapPct / 100.0);
-         int overlapPxY = (int) Math.round(tileHeight_ * overlapPct / 100.0);
-         double effW = tileWidth_  - overlapPxX;
-         double effH = tileHeight_ - overlapPxY;
-         double pixelSizeRatio = manager_.getPixelSizeRatio();
-         double fovW = effW * pixelSizeRatio;
-         double fovH = effH * pixelSizeRatio;
-         double tilePixelX = stagePixel.x - fovW / 2.0;
-         double tilePixelY = stagePixel.y - fovH / 2.0;
-         int dispX = (int) ((tilePixelX - viewOffset.x) * magnification);
-         int dispY = (int) ((tilePixelY - viewOffset.y) * magnification);
-         int dispW = (int) (fovW * magnification);
-         int dispH = (int) (fovH * magnification);
-         Roi stageRoi = new Roi(dispX, dispY, dispW, dispH);
-         stageRoi.setStrokeColor(Color.RED);
-         stageRoi.setStrokeWidth(2);
-         overlay.add(stageRoi);
-      }
-
-      // Green vessel outline, drawn over the tiles/stage-FOV. The generated-position FOVs,
+      // Green vessel outline, drawn over the tiles. The generated-position FOVs,
       // Refine-Z overlays, and the in-progress ROI are added afterward so they appear on top.
       VesselType vessel;
       Shape outline;
@@ -1254,7 +1237,31 @@ public class ExplorerDataSource implements TiledDataViewerDataSource, TiledDataV
       // Refine-Z reference-point markers (green filled squares), drawn over the FOVs/thumbnails.
       addRefineZMarkers(overlay, magnification, viewOffset);
 
-      // Create-Positions ROI — added last so it draws on top of everything (including the
+      // Red rectangle showing the current stage FOV position, drawn over the position FOVs
+      // so it stays visible when the stage sits exactly on a listed position.
+      Point2D.Double stagePixel = stagePositionPixel_;
+      if (stagePixel != null && tileWidth_ > 0 && tileHeight_ > 0) {
+         double overlapPct = manager_.getOverlapPercentage();
+         int overlapPxX = (int) Math.round(tileWidth_  * overlapPct / 100.0);
+         int overlapPxY = (int) Math.round(tileHeight_ * overlapPct / 100.0);
+         double effW = tileWidth_  - overlapPxX;
+         double effH = tileHeight_ - overlapPxY;
+         double pixelSizeRatio = manager_.getPixelSizeRatio();
+         double fovW = effW * pixelSizeRatio;
+         double fovH = effH * pixelSizeRatio;
+         double tilePixelX = stagePixel.x - fovW / 2.0;
+         double tilePixelY = stagePixel.y - fovH / 2.0;
+         int dispX = (int) ((tilePixelX - viewOffset.x) * magnification);
+         int dispY = (int) ((tilePixelY - viewOffset.y) * magnification);
+         int dispW = (int) (fovW * magnification);
+         int dispH = (int) (fovH * magnification);
+         Roi stageRoi = new Roi(dispX, dispY, dispW, dispH);
+         stageRoi.setStrokeColor(Color.RED);
+         stageRoi.setStrokeWidth(2);
+         overlay.add(stageRoi);
+      }
+
+      // Create-Positions ROI - added last so it draws on top of everything (including the
       // vessel) and never hides the vessel outline. Added as Roi objects (not drawn straight
       // to Graphics) so it persists across repaints, like every other overlay element.
       addPositionRoi(overlay, magnification, viewOffset);

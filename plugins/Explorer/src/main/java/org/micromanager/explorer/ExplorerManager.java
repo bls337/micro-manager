@@ -1,7 +1,10 @@
 package org.micromanager.explorer;
 
 import com.google.common.eventbus.Subscribe;
+import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.Dialog;
+import java.awt.GraphicsEnvironment;
 import java.awt.Point;
 import java.awt.Shape;
 import java.awt.geom.AffineTransform;
@@ -38,10 +41,16 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
+import javax.swing.BorderFactory;
+import javax.swing.JDialog;
 import javax.swing.JFileChooser;
+import javax.swing.JLabel;
 import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JProgressBar;
 import javax.swing.SwingUtilities;
 import javax.swing.SwingWorker;
+import javax.swing.WindowConstants;
 import mmcorej.DeviceType;
 import mmcorej.StrVector;
 import mmcorej.org.json.JSONArray;
@@ -52,6 +61,7 @@ import org.micromanager.PositionList;
 import org.micromanager.PropertyMap;
 import org.micromanager.StagePosition;
 import org.micromanager.Studio;
+import org.micromanager.acqj.api.AcquisitionAPI;
 import org.micromanager.acqj.main.AcqEngMetadata;
 import org.micromanager.acquisition.SequenceSettings;
 import org.micromanager.data.Coords;
@@ -103,9 +113,9 @@ import org.micromanager.tileddataviewer.TiledDataViewerFactory;
  *
  * <p>Two separate size concepts are tracked:
  * <ul>
- *   <li>{@code stageTileWidthUm_}/{@code stageTileHeightUm_} — physical stage step in microns
- *       (camera FOV × pixel size, fixed for the session).</li>
- *   <li>{@code tileWidth_}/{@code tileHeight_} (pixels) — display/storage tile size derived
+ *   <li>{@code stageTileWidthUm_}/{@code stageTileHeightUm_} - physical stage step in microns
+ *       (camera FOV x pixel size, fixed for the session).</li>
+ *   <li>{@code tileWidth_}/{@code tileHeight_} (pixels) - display/storage tile size derived
  *       from the pipeline-processed image; set after the first tile is acquired.</li>
  * </ul>
  */
@@ -168,23 +178,41 @@ public class ExplorerManager {
    private String storageDir_;
    private String acqName_;
    // Absolute path of the actual dataset directory (e.g. <base>/Explorer_<ts>.ome.zarr). This is
-   // what is kept, moved, or deleted — storageDir_ is only its (possibly shared) parent.
+   // what is kept, moved, or deleted - storageDir_ is only its (possibly shared) parent.
    private String datasetDir_;
 
    private double initialStageX_ = 0;
    private double initialStageY_ = 0;
    private double pixelSizeUm_ = 1.0;
-   // Affine: camera-pixel delta → stage-micron delta. Null = use scalar fallback.
-   private AffineTransform pixelSizeAffine_ = null;
-   // Pre-computed inverse: stage-micron delta → camera-pixel delta.
-   private AffineTransform pixelSizeAffineInverse_ = null;
+   // Affine: camera-pixel delta -> stage-micron delta. Null = use scalar fallback.
+   private volatile AffineTransform pixelSizeAffine_ = null;
+   // Pre-computed inverse: stage-micron delta -> camera-pixel delta.
+   private volatile AffineTransform pixelSizeAffineInverse_ = null;
    // Session-start affine and its inverse, kept fixed so position calculations stay in
    // the tile-grid coordinate system even after a pixel-size change.
-   private AffineTransform initialPixelSizeAffine_ = null;
-   private AffineTransform initialPixelSizeAffineInverse_ = null;
+   private volatile AffineTransform initialPixelSizeAffine_ = null;
+   private volatile AffineTransform initialPixelSizeAffineInverse_ = null;
    private double overlapPercentage_ = 10.0;
    private volatile boolean acquisitionInterrupted_ = false;
-   private final AtomicInteger pendingBatches_ = new AtomicInteger(0);
+   // Longest wait for an interrupted tile acquisition to end before its dataset is closed.
+   private static final long ACQUISITION_STOP_TIMEOUT_S = 30;
+   private static final long DISPLAY_STOP_TIMEOUT_S = 5;
+   private static final long TILE_ABANDON_TIMEOUT_MS = 5000;
+   private static final long VIEWER_STOP_TIMEOUT_MS = 5000;
+   private static final long ENGINE_IDLE_TIMEOUT_MS = 10000;
+   private static final long ENGINE_SETTLE_MS = 250;
+   // A cleanup shorter than this at MM shutdown shows no "closing" notice.
+   private static final long SHUTDOWN_NOTICE_DELAY_MS = 400;
+   private static final int OPENING_NOTICE_DELAY_MS = 400;
+   // Outlives viewer_ (which is cleared early in a close) so the cleanup can wait for it.
+   private volatile TiledDataViewerAPI closingViewer_ = null;
+   // An extra window on an existing dataset; the Explorer window's state is not its to set.
+   private final boolean viewerOnly_;
+   // True while the acquisition thread is inside the engine's blocking acquisition call.
+   private volatile boolean tileAcquisitionRunning_ = false;
+   // Acquisition executor of the session closed last; its final task may still be running.
+   private volatile ExecutorService closingAcquisition_ = null;
+   private volatile AtomicInteger pendingBatches_ = new AtomicInteger(0);
    // True when pixel size or image dimensions differ from session initial values.
    // Blocks new tile acquisition until settings return to initial values.
    private volatile boolean settingsMismatch_ = false;
@@ -244,18 +272,42 @@ public class ExplorerManager {
    private static final int REFINE_Z_THUMB_PX = 256;
    // The Refine Z window while it is open (status/running route here), else null.
    private RefineZFrame refineZFrame_ = null;
+   private RefineZMapFrame refineZMapFrame_ = null;
+   // Last successful position preview (EDT only); lets the Z map redraw without hardware.
+   private PositionGridResult positionPreview_ = null;
 
-   // Camera orientation / Image Flipper correction
-   private int sessionCorrectionRotation_ = 0;    // 0/90/180/270
-   private boolean sessionCorrectionMirror_ = false; // horizontal mirror
-   private boolean flipperInPipeline_ = false;    // Flipper already corrected images
-   // Raw (pre-correction) affines so Flipper override can restart from them
-   private AffineTransform rawPixelSizeAffine_ = null;
-   private AffineTransform rawInitialPixelSizeAffine_ = null;
+   // Orientation operators (mirror, then rotate CW; see ImageTransformUtils).
+   // sessionCorrection*: applied by Explorer to every incoming (post-pipeline) image.
+   // Written on the acquisition thread (first tile), read on the EDT: hence volatile.
+   private volatile int sessionCorrectionRotation_ = 0;    // 0/90/180/270
+   private volatile boolean sessionCorrectionMirror_ = false; // horizontal mirror
+   // placement*: total camera -> canvas orientation (Image Flipper plus sessionCorrection).
+   private volatile int placementRotation_ = 0;
+   private volatile boolean placementMirror_ = false;
+   private boolean flipperInPipeline_ = false;    // Image Flipper metadata seen this session
+   // Raw core affines (camera pixel -> stage); the canvas affines are derived from these.
+   private volatile AffineTransform rawPixelSizeAffine_ = null;
+   private volatile AffineTransform rawInitialPixelSizeAffine_ = null;
 
    public ExplorerManager(Studio studio, ExplorerFrame frame) {
+      this(studio, frame, false);
+   }
+
+   /**
+    * Creates a manager for the Explorer window, or one that only shows an existing dataset.
+    *
+    * @param viewerOnly true for an additional window opened with openExplore(): it leaves
+    *                   the Explorer window's controls alone and cannot start a session
+    */
+   ExplorerManager(Studio studio, ExplorerFrame frame, boolean viewerOnly) {
       studio_ = studio;
       frame_ = frame;
+      viewerOnly_ = viewerOnly;
+   }
+
+   /** Returns whether tiles are being acquired (or queued to be) in this session. */
+   boolean isAcquiring() {
+      return exploring_ && pendingBatches_.get() > 0;
    }
 
    /** Most recently started/opened Explorer session, or null if none is active. */
@@ -272,14 +324,21 @@ public class ExplorerManager {
     * Starts the explore session.
     */
    public void startExplore() {
+      if (viewerOnly_) {
+         throw new IllegalStateException("This Explorer window only shows an existing dataset");
+      }
       if (exploring_) {
          studio_.logs().showMessage("Explorer session already running.");
+         return;
+      }
+      if (previousSessionStillClosing()) {
          return;
       }
 
       try {
          exploring_ = true;
          viewerClosing_ = false;
+         resetSessionState();
 
          displayExecutor_ = Executors.newSingleThreadExecutor(r ->
                  new Thread(r, "Explorer viewer communication"));
@@ -351,55 +410,36 @@ public class ExplorerManager {
          overlapPercentage_ = studio_.profile().getSettings(ExplorerFrame.class)
                  .getInteger(ExplorerFrame.EXPLORE_OVERLAP_PERCENT, 10);
 
-         // Stage step in microns = camera FOV × pixel size
+         // Stage step in microns = camera FOV x pixel size
          stageTileWidthUm_ = cameraWidth_ * pixelSizeUm_;
          stageTileHeightUm_ = cameraHeight_ * pixelSizeUm_;
+         flipperInPipeline_ = false;
+         placementRotation_ = 0;
+         placementMirror_ = false;
          loadPixelSizeAffine();
-         initialPixelSizeAffine_ = pixelSizeAffine_;
-         initialPixelSizeAffineInverse_ = pixelSizeAffineInverse_;
-
-         // Keep uncorrected copies so the Flipper-detection path can restart cleanly.
-         rawPixelSizeAffine_        = pixelSizeAffine_;
-         rawInitialPixelSizeAffine_ = pixelSizeAffine_;
-         sessionCorrectionRotation_ = 0;
-         sessionCorrectionMirror_   = false;
-         flipperInPipeline_         = false;
-
-         // Issue 1: detect camera mirror from the raw affine (det < 0 → mirror encoded).
-         // Rotation ≠ 0 is only logged; use the Image Flipper plugin for rotation correction.
-         if (pixelSizeAffine_ != null) {
-            int[] corr = ImageTransformUtils.correctionFromAffine(pixelSizeAffine_);
-            if (corr != null && (corr[0] != 0 || corr[1] != 0)) {
-               if (corr[0] != 0) {
-                  studio_.logs().logMessage("Explorer: camera rotation detected ("
-                        + corr[0] + "°); use the Image Flipper plugin for rotation correction");
-               } else {
-                  sessionCorrectionMirror_ = (corr[1] != 0);
-                  if (sessionCorrectionMirror_) {
-                     applyOrientationCorrectionToAffines(0, true);
-                     studio_.logs().logMessage("Explorer: camera mirror detected;"
-                           + " mirror correction applied to canvas affine");
-                  }
-               }
-            }
-         }
+         rawInitialPixelSizeAffine_ = rawPixelSizeAffine_;
+         // An Image Flipper, if any, is only known after the first tile; assume none for now.
+         resolveOrientation(0, false);
 
          // Initial tile-grid estimate uses camera dimensions (corrected after first acq)
-         dataSource_.setTileDimensions(cameraWidth_, cameraHeight_);
+         final int canvasW = canvasCameraWidth();
+         final int canvasH = canvasCameraHeight();
+         dataSource_.setTileDimensions(canvasW, canvasH);
 
          // Build summary metadata for storage
-         SummaryMetadata summaryMetadata = buildSummaryMetadata(cameraWidth_, cameraHeight_);
+         SummaryMetadata summaryMetadata = buildSummaryMetadata(canvasW, canvasH);
          JSONObject summaryMetadataJson = summaryMetadataToJSON(summaryMetadata);
 
-         int overlapX = (int) Math.round(cameraWidth_ * overlapPercentage_ / 100.0);
-         int overlapY = (int) Math.round(cameraHeight_ * overlapPercentage_ / 100.0);
+         int overlapX = (int) Math.round(canvasW * overlapPercentage_ / 100.0);
+         int overlapY = (int) Math.round(canvasH * overlapPercentage_ / 100.0);
          summaryMetadataJson.put("GridPixelOverlapX", overlapX);
          summaryMetadataJson.put("GridPixelOverlapY", overlapY);
          String backend = studio_.profile().getSettings(ExplorerFrame.class)
                  .getString(ExplorerFrame.STORAGE_BACKEND,
                          studio_.profile().getSettings(ExplorerFrame.class)
                                  .getBoolean(ExplorerFrame.USE_OME_ZARR, false)
-                                 ? ExplorerFrame.BACKEND_OME_ZARR : ExplorerFrame.BACKEND_NDTIFF);
+                                 ? ExplorerFrame.BACKEND_OME_ZARR
+                                 : ExplorerFrame.BACKEND_OME_BIGTIFF);
          // Neither OME backend supports RGB; fall back to NDTiff for RGB acquisitions.
          if (isRGB_ && (ExplorerFrame.BACKEND_OME_ZARR.equals(backend)
                  || ExplorerFrame.BACKEND_OME_BIGTIFF.equals(backend))) {
@@ -440,6 +480,7 @@ public class ExplorerManager {
          mm2Viewer_.registerForEvents(displaySettingsRecorder_);
 
          viewer_ = mm2Viewer_.getTiledDataViewer();
+         closingViewer_ = viewer_;
          dataSource_.setViewer(viewer_);
          viewer_.setWindowTitle("Explorer - Right-click/drag to select, Left-click to acquire, "
                + "Left-drag to pan, Wheel to zoom, Ctrl+click to move stage");
@@ -505,6 +546,9 @@ public class ExplorerManager {
          studio_.logs().showMessage("Explorer session already running.");
          return;
       }
+      if (previousSessionStillClosing()) {
+         return;
+      }
 
       // The chooser (FileDialogs.openDir) allows picking a file inside the dataset, but the
       // storage backends all expect the dataset root. Resolve before touching any state, so an
@@ -515,10 +559,57 @@ public class ExplorerManager {
          return;
       }
 
+      exploring_ = true;
+      viewerClosing_ = false;
+      loadedData_ = true;
+      resetSessionState();
+      // Reading a dataset takes a while; on the EDT it would stall every open viewer.
+      final Runnable closeNotice = showOpeningNotice(dir);
+      if (SwingUtilities.isEventDispatchThread()) {
+         new Thread(() -> loadDataset(dir, closeNotice), "Explorer open dataset").start();
+      } else {
+         loadDataset(dir, closeNotice);
+      }
+   }
+
+   /**
+    * Shows a "busy" notice while a dataset is opened, unless opening finishes quickly.
+    *
+    * @return closes the notice; safe to call from any thread
+    */
+   private Runnable showOpeningNotice(String dir) {
+      if (GraphicsEnvironment.isHeadless()) {
+         return () -> { };
+      }
+      final Runnable[] closer = new Runnable[1];
+      runOnEdt(() -> {
+         final JDialog notice = new JDialog(frame_.isDisplayable() ? frame_ : null,
+               "Explorer", Dialog.ModalityType.MODELESS);
+         // The time to read a dataset's index cannot be predicted, hence no percentage.
+         final JProgressBar bar = new JProgressBar();
+         bar.setIndeterminate(true);
+         final JPanel panel = new JPanel(new BorderLayout(0, 10));
+         panel.setBorder(BorderFactory.createEmptyBorder(16, 24, 16, 24));
+         panel.add(new JLabel("Opening " + new File(dir).getName() + "..."),
+               BorderLayout.NORTH);
+         panel.add(bar, BorderLayout.CENTER);
+         notice.add(panel);
+         notice.pack();
+         notice.setLocationRelativeTo(frame_.isDisplayable() ? frame_ : null);
+         final javax.swing.Timer showTimer = new javax.swing.Timer(
+               OPENING_NOTICE_DELAY_MS, e -> notice.setVisible(true));
+         showTimer.setRepeats(false);
+         showTimer.start();
+         closer[0] = () -> SwingUtilities.invokeLater(() -> {
+            showTimer.stop();
+            notice.dispose();
+         });
+      });
+      return closer[0];
+   }
+
+   private void loadDataset(String dir, Runnable closeNotice) {
       try {
-         exploring_ = true;
-         viewerClosing_ = false;
-         loadedData_ = true;
 
          displayExecutor_ = Executors.newSingleThreadExecutor(r ->
                  new Thread(r, "Explorer viewer communication"));
@@ -573,11 +664,26 @@ public class ExplorerManager {
          // Determine tile dimensions from first stored image
          int tw = imageWidth;
          int th = imageHeight;
+         boolean hasImages = false;
+         boolean readable = false;
          for (HashMap<String, Object> axes : storage_.getAxesSet()) {
+            hasImages = true;
             EssentialImageMetadata meta = storage_.getEssentialImageMetadata(axes);
-            tw = meta.width;
-            th = meta.height;
-            break;
+            // Null for a tile whose file was not completely written (e.g. an aborted session).
+            if (meta != null) {
+               tw = meta.width;
+               th = meta.height;
+               readable = true;
+               break;
+            }
+         }
+         if (hasImages && !readable) {
+            closeNotice.run();
+            studio_.logs().showError("This Explorer dataset cannot be opened: none of its "
+                  + "images can be read.\nIt was probably not closed properly (for example, "
+                  + "Micro-Manager exited while it was being written).\n\n" + dir);
+            stopExplore(false);
+            return;
          }
          tileWidth_ = tw;
          tileHeight_ = th;
@@ -615,122 +721,142 @@ public class ExplorerManager {
             studio_.logs().logError(e, "Explorer: failed to parse stored summary metadata");
          }
 
-         mm2DataProvider_ = TiledDataViewerFactory.createDataProvider(
-                 studio_.data(), new NDTiffProviderAdapter(storage_), acqName_,
-                 parsedSummaryMetadata);
-         TiledDataViewerAcqInterface acqInterface = createAcqInterface();
-         mm2Viewer_ = TiledDataViewerFactory.createDataViewer(
-               studio_, dataSource_, acqInterface, mm2DataProvider_,
-               summaryMetadata, pixelSizeUm_, isRGB_);
-         mm2Viewer_.setAccumulateStats(true);
-         mm2Viewer_.registerForEvents(displaySettingsRecorder_);
-
-         // Load saved MM display settings or derive from heuristics. Applying these is
-         // deferred until after initializeViewerToLoaded() has registered the channels
-         // (below), so the settings attach to channels that already exist in the display
-         // model. The channel NAMES shown in the Inspector and overlay dropdowns come from
-         // each channel's DisplaySettings .getName() (see applyDisplaySettingsHeuristics,
-         // which now sets .name(...)), not from the channel scrollbar.
-         File mmSettingsFile = new File(dir, MM_DISPLAY_SETTINGS_FILE);
-         final DisplaySettings savedMMSettings = mmSettingsFile.canRead()
-               ? DefaultDisplaySettings.getSavedDisplaySettings(mmSettingsFile) : null;
-
-         viewer_ = mm2Viewer_.getTiledDataViewer();
-         dataSource_.setViewer(viewer_);
-         viewer_.setWindowTitle("Explorer - " + acqName_);
-
-         mm2Viewer_.setOverlayerPlugin(dataSource_);
-         viewer_.setCustomCanvasMouseListener(dataSource_);
-
-         viewer_.setReadTimeMetadataFunction(tags -> {
-            try {
-               if (tags.has("ElapsedTime-ms")) {
-                  return tags.getLong("ElapsedTime-ms");
-               }
-            } catch (Exception e) {
-               // Ignore
-            }
-            return 0L;
-         });
-         viewer_.setReadZMetadataFunction(tags -> tags.optDouble("ZPositionUm", 0.0));
-         viewer_.setViewOffset(0, 0);
-
-         File viewStateFile = new File(dir, VIEW_STATE_FILE);
-         final JSONObject savedViewState = loadViewState(viewStateFile);
-
-         if (displayExecutor_ != null && viewer_ != null) {
-            displayExecutor_.submit(() -> {
-               try {
-                  List<Image> seedImages = new ArrayList<>();
-                  List<HashMap<String, Object>> seedAxesList = new ArrayList<>();
-                  Set<Object> seenChannels = new LinkedHashSet<>();
-                  for (HashMap<String, Object> axes : storage_.getAxesSet()) {
-                     Object ch = axes.get("channel");
-                     if (!seenChannels.add(ch == null ? "" : ch)) {
-                        continue;
-                     }
-                     HashMap<String, Object> channelAxes = new HashMap<>();
-                     if (ch != null) {
-                        channelAxes.put("channel", ch);
-                     }
-                     try {
-                        Image img = mm2DataProvider_.getDownsampledImageByAxes(axes);
-                        if (img != null) {
-                           mm2DataProvider_.newImageArrived(img, channelAxes);
-                           seedImages.add(img);
-                           seedAxesList.add(channelAxes);
-                        }
-                     } catch (Exception e) {
-                        studio_.logs().logMessage(
-                                 "Explorer: exception fetching seed image: " + e);
-                     }
-                  }
-                  if (mm2Viewer_ != null && !seedImages.isEmpty()) {
-                     mm2Viewer_.newTileArrived(seedImages, seedAxesList);
-                  }
-                  // Register the (named) channels in the display model FIRST.
-                  viewer_.initializeViewerToLoaded(null);
-                  // Now that channels exist, apply display settings so they attach to the
-                  // named channels (colors, contrast). Done here -- not synchronously during
-                  // construction -- so the channel names are not lost.
-                  try {
-                     if (savedMMSettings != null) {
-                        mm2Viewer_.setDisplaySettings(savedMMSettings);
-                     } else {
-                        applyDisplaySettingsHeuristics(summaryMetadata);
-                     }
-                  } catch (Exception e) {
-                     studio_.logs().logError(e, "Failed to initialize DisplaySettings");
-                  }
-                  viewer_.update();
-
-                  if (savedViewState != null && viewer_ != null) {
-                     double mag = savedViewState.optDouble("magnification", 0);
-                     if (mag > 0) {
-                        Point2D.Double displaySize = viewer_.getDisplayImageSize();
-                        double newW = displaySize.x / mag;
-                        double newH = displaySize.y / mag;
-                        viewer_.setFullResSourceDataSize(newW, newH);
-                     }
-                     viewer_.setViewOffset(
-                             savedViewState.optDouble("xView", 0),
-                             savedViewState.optDouble("yView", 0));
-                     viewer_.update();
-                  }
-               } catch (NullPointerException e) {
-                  studio_.logs().logMessage("Explorer: NPE in histogram seed: " + e);
-               }
-            });
-         }
-
-         studio_.logs().logMessage("Explorer: opened dataset from " + dir);
-         studio_.events().registerForEvents(this);
-         activeInstance_ = this;
+         final SummaryMetadata parsedSummary = parsedSummaryMetadata;
+         runOnEdt(() -> showLoadedDataset(dir, summaryMetadata, parsedSummary));
 
       } catch (Exception e) {
+         if (!exploring_) {
+            // The session was closed while the dataset was being read.
+            return;
+         }
          studio_.logs().logMessage("Explorer: openExplore EXCEPTION: " + e);
+         closeNotice.run();
          studio_.logs().showError(e, "Failed to open Explorer dataset.");
          stopExplore(false);
+      } finally {
+         closeNotice.run();
+      }
+   }
+
+   private void showLoadedDataset(String dir, JSONObject summaryMetadata,
+         SummaryMetadata parsedSummaryMetadata) {
+      // Closed while the dataset was being read (e.g. Micro-Manager is shutting down).
+      if (!exploring_) {
+         return;
+      }
+      mm2DataProvider_ = TiledDataViewerFactory.createDataProvider(
+              studio_.data(), new NDTiffProviderAdapter(storage_), acqName_,
+              parsedSummaryMetadata);
+      TiledDataViewerAcqInterface acqInterface = createAcqInterface();
+      mm2Viewer_ = TiledDataViewerFactory.createDataViewer(
+            studio_, dataSource_, acqInterface, mm2DataProvider_,
+            summaryMetadata, pixelSizeUm_, isRGB_);
+      mm2Viewer_.setAccumulateStats(true);
+      mm2Viewer_.registerForEvents(displaySettingsRecorder_);
+
+      // Load saved MM display settings or derive from heuristics. Applying these is
+      // deferred until after initializeViewerToLoaded() has registered the channels
+      // (below), so the settings attach to channels that already exist in the display
+      // model. The channel NAMES shown in the Inspector and overlay dropdowns come from
+      // each channel's DisplaySettings .getName() (see applyDisplaySettingsHeuristics,
+      // which now sets .name(...)), not from the channel scrollbar.
+      File mmSettingsFile = new File(dir, MM_DISPLAY_SETTINGS_FILE);
+      final DisplaySettings savedMMSettings = mmSettingsFile.canRead()
+            ? DefaultDisplaySettings.getSavedDisplaySettings(mmSettingsFile) : null;
+
+      viewer_ = mm2Viewer_.getTiledDataViewer();
+      closingViewer_ = viewer_;
+      dataSource_.setViewer(viewer_);
+      viewer_.setWindowTitle("Explorer - " + acqName_);
+
+      mm2Viewer_.setOverlayerPlugin(dataSource_);
+      viewer_.setCustomCanvasMouseListener(dataSource_);
+
+      viewer_.setReadTimeMetadataFunction(tags -> {
+         try {
+            if (tags.has("ElapsedTime-ms")) {
+               return tags.getLong("ElapsedTime-ms");
+            }
+         } catch (Exception e) {
+            // Ignore
+         }
+         return 0L;
+      });
+      viewer_.setReadZMetadataFunction(tags -> tags.optDouble("ZPositionUm", 0.0));
+      viewer_.setViewOffset(0, 0);
+
+      File viewStateFile = new File(dir, VIEW_STATE_FILE);
+      final JSONObject savedViewState = loadViewState(viewStateFile);
+
+      if (displayExecutor_ != null && viewer_ != null) {
+         displayExecutor_.submit(() -> {
+            try {
+               List<Image> seedImages = new ArrayList<>();
+               List<HashMap<String, Object>> seedAxesList = new ArrayList<>();
+               Set<Object> seenChannels = new LinkedHashSet<>();
+               for (HashMap<String, Object> axes : storage_.getAxesSet()) {
+                  Object ch = axes.get("channel");
+                  if (!seenChannels.add(ch == null ? "" : ch)) {
+                     continue;
+                  }
+                  HashMap<String, Object> channelAxes = new HashMap<>();
+                  if (ch != null) {
+                     channelAxes.put("channel", ch);
+                  }
+                  try {
+                     Image img = mm2DataProvider_.getDownsampledImageByAxes(axes);
+                     if (img != null) {
+                        mm2DataProvider_.newImageArrived(img, channelAxes);
+                        seedImages.add(img);
+                        seedAxesList.add(channelAxes);
+                     }
+                  } catch (Exception e) {
+                     studio_.logs().logMessage(
+                              "Explorer: exception fetching seed image: " + e);
+                  }
+               }
+               if (mm2Viewer_ != null && !seedImages.isEmpty()) {
+                  mm2Viewer_.newTileArrived(seedImages, seedAxesList);
+               }
+               // Register the (named) channels in the display model FIRST.
+               viewer_.initializeViewerToLoaded(null);
+               // Now that channels exist, apply display settings so they attach to the
+               // named channels (colors, contrast). Done here -- not synchronously during
+               // construction -- so the channel names are not lost.
+               try {
+                  if (savedMMSettings != null) {
+                     mm2Viewer_.setDisplaySettings(savedMMSettings);
+                  } else {
+                     applyDisplaySettingsHeuristics(summaryMetadata);
+                  }
+               } catch (Exception e) {
+                  studio_.logs().logError(e, "Failed to initialize DisplaySettings");
+               }
+               viewer_.update();
+
+               if (savedViewState != null && viewer_ != null) {
+                  double mag = savedViewState.optDouble("magnification", 0);
+                  if (mag > 0) {
+                     Point2D.Double displaySize = viewer_.getDisplayImageSize();
+                     double newW = displaySize.x / mag;
+                     double newH = displaySize.y / mag;
+                     viewer_.setFullResSourceDataSize(newW, newH);
+                  }
+                  viewer_.setViewOffset(
+                          savedViewState.optDouble("xView", 0),
+                          savedViewState.optDouble("yView", 0));
+                  viewer_.update();
+               }
+            } catch (NullPointerException e) {
+               studio_.logs().logMessage("Explorer: NPE in histogram seed: " + e);
+            }
+         });
+      }
+
+      studio_.logs().logMessage("Explorer: opened dataset from " + dir);
+      studio_.events().registerForEvents(this);
+      if (!viewerOnly_) {
+         activeInstance_ = this;
       }
    }
 
@@ -793,26 +919,53 @@ public class ExplorerManager {
       pendingBatches_.set(0);
       sessionCorrectionRotation_ = 0;
       sessionCorrectionMirror_   = false;
+      placementRotation_         = 0;
+      placementMirror_           = false;
       flipperInPipeline_         = false;
       rawPixelSizeAffine_        = null;
       rawInitialPixelSizeAffine_ = null;
-      frame_.setExploringActive(false, false);
+      if (!viewerOnly_) {
+         frame_.setExploringActive(false, false);
+         // The interrupted acquisition task no longer reports its own end (its count was reset).
+         frame_.setAcquisitionInProgress(false);
+      }
       vesselAnchorType_ = null;
       vesselUsedHcsCal_ = false;
       vesselOutlinePending_ = false;
+      final RefineZFrame refineZ = refineZFrame_;
+      if (refineZ != null) {
+         cancelRefineZ();
+         if (SwingUtilities.isEventDispatchThread()) {
+            refineZ.dispose();
+         } else {
+            SwingUtilities.invokeLater(refineZ::dispose);
+         }
+      }
+      positionPreview_ = null;
       if (dataSource_ != null) {
          dataSource_.clearPendingTiles();
          dataSource_.clearVesselOutline();
          dataSource_.setPositionTool(ExplorerDataSource.PositionTool.NONE);
       }
 
+      // Not shutdownNow(): its tasks read tiles from storage, and interrupting a thread in a
+      // file read closes that file's channel for good, which then fails the dataset's finalize.
+      final ExecutorService stoppingDisplay = displayExecutor_;
       if (displayExecutor_ != null) {
-         displayExecutor_.shutdownNow();
+         displayExecutor_.shutdown();
          displayExecutor_ = null;
       }
+      // Not shutdownNow(): an interrupt makes the blocking acquisition call report an error
+      // and return while the engine is still running. Queued tasks see the shutdown and skip
+      // their work; the tile being acquired is ended by halting the acquisition.
+      final ExecutorService stoppingAcquisition = acquisitionExecutor_;
       if (acquisitionExecutor_ != null) {
-         acquisitionExecutor_.shutdownNow();
+         acquisitionExecutor_.shutdown();
+         closingAcquisition_ = acquisitionExecutor_;
          acquisitionExecutor_ = null;
+         if (tileAcquisitionRunning_) {
+            studio_.acquisitions().abortAcquisition();
+         }
       }
       if (stagePollingExecutor_ != null) {
          stagePollingExecutor_.shutdownNow();
@@ -864,15 +1017,43 @@ public class ExplorerManager {
          dataSource_ = null;
       }
 
+      final TiledDataViewerAPI stoppingViewer = closingViewer_;
+      closingViewer_ = null;
       final MultiresNDTiffAPI storageToClose = storage_;
       final boolean doDelete = deleteTempFiles;
       storage_ = null;
       if (storageToClose != null || doDelete) {
          Runnable cleanupTask = () -> {
-            try {
-               Thread.sleep(1000);
-            } catch (InterruptedException ignored) {
-               Thread.currentThread().interrupt();
+            // shutdownNow() only interrupts: a tile still being acquired could hand images to
+            // the storage after it is finalized, so wait for that task to end first.
+            if (stoppingAcquisition != null) {
+               try {
+                  if (!stoppingAcquisition.awaitTermination(
+                        ACQUISITION_STOP_TIMEOUT_S, TimeUnit.SECONDS)) {
+                     studio_.logs().logError("Explorer: tile acquisition did not stop within "
+                           + ACQUISITION_STOP_TIMEOUT_S + " s; closing the dataset anyway");
+                  }
+               } catch (InterruptedException ignored) {
+                  Thread.currentThread().interrupt();
+               }
+            }
+            // Tasks reading tiles for the display get a moment to end by themselves; one that
+            // is stuck (e.g. waiting for a busy EDT during shutdown) is interrupted after all.
+            if (stoppingDisplay != null) {
+               try {
+                  if (!stoppingDisplay.awaitTermination(
+                        DISPLAY_STOP_TIMEOUT_S, TimeUnit.SECONDS)) {
+                     stoppingDisplay.shutdownNow();
+                  }
+               } catch (InterruptedException ignored) {
+                  Thread.currentThread().interrupt();
+               }
+            }
+            // The closing viewer may still be rendering from the storage on its own threads.
+            if (stoppingViewer != null
+                  && !stoppingViewer.awaitRenderingStopped(VIEWER_STOP_TIMEOUT_MS)) {
+               studio_.logs().logMessage("Explorer: the viewer was still rendering after "
+                     + VIEWER_STOP_TIMEOUT_MS + " ms; closing the dataset anyway");
             }
             if (storageToClose != null) {
                try {
@@ -891,9 +1072,14 @@ public class ExplorerManager {
                   if (!storageToClose.isFinished()) {
                      storageToClose.finishedWriting();
                   }
+               } catch (Exception e) {
+                  logStorageCloseError(e, "finalizing", doDelete);
+               }
+               // Always close, also after a failed finalize: open files cannot be deleted.
+               try {
                   storageToClose.close();
                } catch (Exception e) {
-                  studio_.logs().logError(e, "Error closing storage");
+                  logStorageCloseError(e, "closing", doDelete);
                }
             }
             if (doDelete) {
@@ -905,11 +1091,95 @@ public class ExplorerManager {
                deleteTempStorage();
             }
          };
-         if (deleteTempFiles && shutdownInProgress_) {
-            cleanupTask.run();
+         // During shutdown the JVM exits without waiting for other threads, which would leave
+         // the dataset half finalized (or half deleted), so do the work before returning.
+         if (shutdownInProgress_) {
+            runCleanupDuringShutdown(cleanupTask);
          } else {
             new Thread(cleanupTask, "Explorer cleanup").start();
          }
+      }
+   }
+
+   /**
+    * Runs the cleanup to completion before returning. On the EDT it runs on a worker thread
+    * behind a modal notice, which keeps the UI painting and tells the user what MM waits for.
+    */
+   private void runCleanupDuringShutdown(Runnable cleanupTask) {
+      if (!SwingUtilities.isEventDispatchThread() || GraphicsEnvironment.isHeadless()) {
+         cleanupTask.run();
+         return;
+      }
+      final JDialog notice = new JDialog(frame_.isDisplayable() ? frame_ : null,
+            "Explorer", Dialog.ModalityType.APPLICATION_MODAL);
+      notice.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
+      final JLabel label = new JLabel("Closing the Explorer dataset, please wait...");
+      label.setBorder(BorderFactory.createEmptyBorder(16, 24, 16, 24));
+      notice.add(label);
+      notice.pack();
+      notice.setLocationRelativeTo(frame_.isDisplayable() ? frame_ : null);
+      final Thread worker = new Thread(() -> {
+         try {
+            cleanupTask.run();
+         } finally {
+            SwingUtilities.invokeLater(notice::dispose);
+         }
+      }, "Explorer cleanup");
+      worker.start();
+      try {
+         worker.join(SHUTDOWN_NOTICE_DELAY_MS);
+      } catch (InterruptedException e) {
+         Thread.currentThread().interrupt();
+      }
+      if (worker.isAlive()) {
+         // Blocks here, dispatching events, until the worker disposes the notice.
+         notice.setVisible(true);
+      }
+   }
+
+   /**
+    * Tells the user to wait when the previous session's last tile is still being wound down:
+    * that task shares this manager's state and would add its tile to a new session.
+    */
+   private boolean previousSessionStillClosing() {
+      final ExecutorService closing = closingAcquisition_;
+      if (closing == null || closing.isTerminated()) {
+         closingAcquisition_ = null;
+         return false;
+      }
+      studio_.logs().showMessage(
+            "The previous Explorer session is still closing. Please try again in a moment.");
+      return true;
+   }
+
+   /** Submits a task, doing nothing when the session closed (and shut the executor) meanwhile. */
+   private static void submitUnlessClosed(ExecutorService session, Runnable task) {
+      try {
+         session.submit(task);
+      } catch (RejectedExecutionException ignored) {
+         // Closing the session has already reset everything this task would have reported.
+      }
+   }
+
+   /** A dataset that is about to be deleted need not be intact, so its errors stay brief. */
+   private void logStorageCloseError(Exception e, String action, boolean deleting) {
+      if (deleting) {
+         studio_.logs().logMessage("Explorer: " + action + " the temporary dataset failed ("
+               + e + "); it is being deleted anyway");
+      } else {
+         studio_.logs().logError(e, "Explorer: error " + action + " the dataset");
+      }
+   }
+
+   /**
+    * Clears state that a previous session can leave behind. The batch count is a new object
+    * because a task still running from that session lowers the count it started with.
+    */
+   private void resetSessionState() {
+      pendingBatches_ = new AtomicInteger(0);
+      shutdownInProgress_ = false;
+      if (!viewerOnly_) {
+         frame_.setAcquisitionInProgress(false);
       }
    }
 
@@ -923,7 +1193,13 @@ public class ExplorerManager {
          return;
       }
       shutdownInProgress_ = true;
-      onViewerClosed();
+      if (viewerClosing_) {
+         return;
+      }
+      viewerClosing_ = true;
+      // Not onViewerClosed(): the viewer did not start this close, so it must be closed too,
+      // or it keeps rendering from the storage that is finalized or deleted below.
+      stopExplore(!loadedData_ && !keepTempDataOnClose_);
    }
 
    @Subscribe
@@ -1277,64 +1553,115 @@ public class ExplorerManager {
    }
 
    /**
-    * Returns the inverse of the "mirror-X then rotate CW by rotation degrees" correction
-    * transform.  Composing this into the canvas affine (A_corrected = A_raw * corrInv)
-    * keeps canvas-pixel-delta → stage-micron-delta correct after tile images have been
-    * corrected by the same mirror+rotation.
+    * Chooses the pixel operation and canvas orientation so that the lowest stage X/Y is the
+    * canvas top-left, given the Image Flipper operator already applied by the pipeline.
+    * Rebuilds the canvas affines from the raw ones.
     */
-   private AffineTransform buildCorrectionAffineInverse(int rotation, boolean mirror) {
-      AffineTransform inv = new AffineTransform();
-      if (rotation == 90) {
-         inv.quadrantRotate(1); // CCW 90° = inverse of CW 90°
-      } else if (rotation == 180) {
-         inv.quadrantRotate(2);
-      } else if (rotation == 270) {
-         inv.quadrantRotate(3);
+   private void resolveOrientation(int flipRotation, boolean flipMirror) {
+      int[] r = ImageTransformUtils.resolveOrientation(
+            rawInitialPixelSizeAffine_, flipRotation, flipMirror);
+      sessionCorrectionRotation_ = r[0];
+      sessionCorrectionMirror_ = r[1] != 0;
+      placementRotation_ = r[2];
+      placementMirror_ = r[3] != 0;
+      if (r[0] != 0 || r[1] != 0) {
+         studio_.logs().logMessage("Explorer: orienting tiles to the stage (rotation="
+               + r[0] + ", mirror=" + sessionCorrectionMirror_ + ")");
       }
-      if (mirror) {
-         inv.preConcatenate(AffineTransform.getScaleInstance(-1.0, 1.0));
+
+      pixelSizeAffine_ = orientAffine(rawPixelSizeAffine_);
+      pixelSizeAffineInverse_ = inverseOrNull(pixelSizeAffine_);
+      if (pixelSizeAffineInverse_ == null) {
+         pixelSizeAffine_ = null;
       }
-      return inv;
+      initialPixelSizeAffine_ = orientAffine(rawInitialPixelSizeAffine_);
+      initialPixelSizeAffineInverse_ = inverseOrNull(initialPixelSizeAffine_);
+      if (initialPixelSizeAffineInverse_ == null) {
+         initialPixelSizeAffine_ = null;
+      }
+   }
+
+   /** True when the canvas X axis runs along the camera's Y axis (90/270 deg orientation). */
+   private boolean canvasSwapsCameraAxes() {
+      return placementRotation_ % 180 != 0;
+   }
+
+   /** Camera image width as oriented on the canvas (current camera ROI). */
+   private int canvasCameraWidth() {
+      return canvasSwapsCameraAxes() ? cameraHeight_ : cameraWidth_;
+   }
+
+   private int canvasCameraHeight() {
+      return canvasSwapsCameraAxes() ? cameraWidth_ : cameraHeight_;
+   }
+
+   /** Session-start camera image width as oriented on the canvas. */
+   private int canvasInitialCameraWidth() {
+      return canvasSwapsCameraAxes() ? initialCameraHeight_ : initialCameraWidth_;
+   }
+
+   private int canvasInitialCameraHeight() {
+      return canvasSwapsCameraAxes() ? initialCameraWidth_ : initialCameraHeight_;
    }
 
    /**
-    * Composes the orientation correction into both the current and session-start
-    * canvas affines and recomputes their inverses.
+    * Converts a raw affine (camera pixel -> stage) into the canvas affine (canvas pixel ->
+    * stage) by undoing the camera -> canvas orientation. Null in, null out.
     */
-   private void applyOrientationCorrectionToAffines(int rotation, boolean mirror) {
-      AffineTransform corrInv = buildCorrectionAffineInverse(rotation, mirror);
-      if (pixelSizeAffine_ != null) {
-         AffineTransform c = new AffineTransform(pixelSizeAffine_);
-         c.concatenate(corrInv);
-         pixelSizeAffine_ = c;
-         try {
-            pixelSizeAffineInverse_ = c.createInverse();
-         } catch (NoninvertibleTransformException e) {
-            pixelSizeAffine_ = null;
-            pixelSizeAffineInverse_ = null;
-         }
+   private AffineTransform orientAffine(AffineTransform raw) {
+      if (raw == null) {
+         return null;
       }
-      if (initialPixelSizeAffine_ != null) {
-         AffineTransform c = new AffineTransform(initialPixelSizeAffine_);
-         c.concatenate(corrInv);
-         initialPixelSizeAffine_ = c;
-         try {
-            initialPixelSizeAffineInverse_ = c.createInverse();
-         } catch (NoninvertibleTransformException e) {
-            initialPixelSizeAffine_ = null;
-            initialPixelSizeAffineInverse_ = null;
-         }
+      int[] inv = ImageTransformUtils.invertCorrection(
+            placementRotation_, placementMirror_ ? 1 : 0);
+      AffineTransform c = new AffineTransform(raw);
+      c.concatenate(ImageTransformUtils.orientationAffine(inv[0], inv[1] != 0));
+      return c;
+   }
+
+   private static AffineTransform inverseOrNull(AffineTransform at) {
+      if (at == null) {
+         return null;
       }
+      try {
+         return at.createInverse();
+      } catch (NoninvertibleTransformException e) {
+         return null;
+      }
+   }
+
+   /**
+    * Metadata for an image whose pixels Explorer re-oriented: the affine is made to describe
+    * the stored pixels and the Image Flipper tags are neutralized, so that downstream
+    * orientation correction (e.g. Stitch) does not correct the image a second time.
+    */
+   private Metadata orientedMetadata(Metadata md) {
+      if (md == null) {
+         return null;
+      }
+      Metadata.Builder b = md.copyBuilderPreservingUUID();
+      AffineTransform raw = md.getPixelSizeAffine();
+      if (raw != null) {
+         b.pixelSizeAffine(orientAffine(raw));
+      }
+      PropertyMap userData = md.getUserData();
+      if (userData != null && userData.containsInteger("ImageFlipper-Rotation")) {
+         b.userData(userData.copyBuilder()
+               .putInteger("ImageFlipper-Rotation", 0)
+               .putString("ImageFlipper-Mirror", "Off").build());
+      }
+      return b.build();
    }
 
    /**
     * Loads and validates the pixel-size affine transform from the core.
-    * Sets pixelSizeAffine_ / pixelSizeAffineInverse_ on success, leaves both null
-    * (scalar fallback) on any failure or if the affine does not match pixelSizeUm_.
-    * The MM core affine has zero translation terms, so AffineTransform.transform()
-    * on a pixel-delta Point2D gives the correct stage-micron delta.
+    * Sets rawPixelSizeAffine_ and the oriented pixelSizeAffine_ / pixelSizeAffineInverse_ on
+    * success, leaves them null (scalar fallback) on any failure or if the affine does not
+    * match pixelSizeUm_. The MM core affine has zero translation terms, so
+    * AffineTransform.transform() on a pixel-delta Point2D gives the stage-micron delta.
     */
    private void loadPixelSizeAffine() {
+      rawPixelSizeAffine_ = null;
       pixelSizeAffine_ = null;
       pixelSizeAffineInverse_ = null;
       if (pixelSizeUm_ <= 0) {
@@ -1350,42 +1677,27 @@ public class ExplorerManager {
                   + " by >10%; using scalar coordinate conversion");
             return;
          }
-         pixelSizeAffine_ = at;
-         try {
-            pixelSizeAffineInverse_ = at.createInverse();
-         } catch (NoninvertibleTransformException e) {
+         if (inverseOrNull(at) == null) {
             studio_.logs().logMessage(
                   "Explorer: pixel-size affine is singular; using scalar coordinate conversion");
-            pixelSizeAffine_ = null;
+            return;
          }
+         rawPixelSizeAffine_ = at;
+         pixelSizeAffine_ = orientAffine(at);
+         pixelSizeAffineInverse_ = inverseOrNull(pixelSizeAffine_);
       } catch (Exception e) {
          studio_.logs().logMessage("Explorer: could not load pixel-size affine ("
                + e.getMessage() + "); using scalar coordinate conversion");
-      }
-      // Re-apply session correction so that stage-movement affine stays consistent
-      // after an objective / pixel-size change.
-      if (pixelSizeAffine_ != null
-            && (sessionCorrectionMirror_ || sessionCorrectionRotation_ != 0)) {
-         AffineTransform corrInv = buildCorrectionAffineInverse(
-               sessionCorrectionRotation_, sessionCorrectionMirror_);
-         AffineTransform c = new AffineTransform(pixelSizeAffine_);
-         c.concatenate(corrInv);
-         pixelSizeAffine_ = c;
-         try {
-            pixelSizeAffineInverse_ = c.createInverse();
-         } catch (NoninvertibleTransformException e) {
-            pixelSizeAffine_ = null;
-            pixelSizeAffineInverse_ = null;
-         }
       }
    }
 
    /**
     * Acquires multiple tiles sequentially, moving the stage between positions.
-    * Stage step is based on the camera FOV × pixel size (stageTileWidthUm_/stageTileHeightUm_).
+    * Stage step is based on the camera FOV x pixel size (stageTileWidthUm_/stageTileHeightUm_).
     */
    public void acquireMultipleTiles(List<Point> tiles) {
-      if (!exploring_ || acquisitionExecutor_ == null || tiles.isEmpty()) {
+      final ExecutorService session = acquisitionExecutor_;
+      if (!exploring_ || session == null || tiles.isEmpty()) {
          return;
       }
       if (settingsMismatch_) {
@@ -1394,7 +1706,8 @@ public class ExplorerManager {
 
       acquisitionInterrupted_ = false;
 
-      int batchCount = pendingBatches_.incrementAndGet();
+      final AtomicInteger batches = pendingBatches_;
+      int batchCount = batches.incrementAndGet();
       if (batchCount == 1) {
          dataSource_.setAcquisitionInProgress(true);
          frame_.setAcquisitionInProgress(true);
@@ -1405,15 +1718,15 @@ public class ExplorerManager {
       }
       redrawOverlay();
 
-      acquisitionExecutor_.submit(() -> {
+      final Runnable task = () -> {
          try {
             for (Point tile : tiles) {
-               if (acquisitionInterrupted_) {
+               if (acquisitionInterrupted_ || session.isShutdown()) {
                   break;
                }
                if (settingsMismatch_) {
                   studio_.logs().logMessage(
-                        "Explorer: aborting in-flight acquisition — settings changed "
+                        "Explorer: aborting in-flight acquisition - settings changed "
                               + "(pixel size or ROI mismatch)");
                   acquisitionInterrupted_ = true;
                   break;
@@ -1421,15 +1734,22 @@ public class ExplorerManager {
                moveStageAndAcquireTile(tile.x, tile.y);
             }
 
+         } catch (InterruptedException e) {
+            // The session was closed while acquiring; nothing went wrong.
+            studio_.logs().logMessage("Explorer: tile acquisition stopped, session closed");
          } catch (Exception e) {
             studio_.logs().logError(e, "Explorer: error during multi-tile acquisition");
          } finally {
-            if (pendingBatches_.decrementAndGet() == 0) {
-               dataSource_.setAcquisitionInProgress(false);
+            if (batches.decrementAndGet() == 0) {
+               final ExplorerDataSource dataSource = dataSource_;
+               if (dataSource != null) {
+                  dataSource.setAcquisitionInProgress(false);
+               }
                frame_.setAcquisitionInProgress(false);
             }
          }
-      });
+      };
+      submitUnlessClosed(session, task);
    }
 
    /**
@@ -1442,10 +1762,12 @@ public class ExplorerManager {
          throws Exception {
       // Stage step in microns: derived from camera FOV (not pipeline-output tile size).
       // The pipeline may resize images, but the stage still moves by the camera FOV.
-      double overlapFraction = overlapPercentage_ / 100.0;
-      // Effective tile step in camera-pixel space (affine operates on camera pixels).
-      double effectivePixelStepX = cameraWidth_  * (1.0 - overlapFraction);
-      double effectivePixelStepY = cameraHeight_ * (1.0 - overlapFraction);
+      // Whole-pixel overlap, rounded as the tile grid and storage round it; a fractional
+      // step would make the sample creep relative to the grid with every tile.
+      int canvasW = canvasCameraWidth();
+      int canvasH = canvasCameraHeight();
+      double effectivePixelStepX = canvasW - Math.round(canvasW * overlapPercentage_ / 100.0);
+      double effectivePixelStepY = canvasH - Math.round(canvasH * overlapPercentage_ / 100.0);
 
       double targetX;
       double targetY;
@@ -1457,8 +1779,11 @@ public class ExplorerManager {
          targetX = initialStageX_ + stageOffset.x;
          targetY = initialStageY_ + stageOffset.y;
       } else {
-         double effectiveStepWidthUm  = stageTileWidthUm_  * (1.0 - overlapFraction);
-         double effectiveStepHeightUm = stageTileHeightUm_ * (1.0 - overlapFraction);
+         boolean swap = canvasSwapsCameraAxes();
+         double effectiveStepWidthUm  = (swap ? stageTileHeightUm_ : stageTileWidthUm_)
+               * effectivePixelStepX / canvasW;
+         double effectiveStepHeightUm = (swap ? stageTileWidthUm_ : stageTileHeightUm_)
+               * effectivePixelStepY / canvasH;
          targetX = initialStageX_ + col * effectiveStepWidthUm;
          targetY = initialStageY_ + row * effectiveStepHeightUm;
       }
@@ -1482,7 +1807,8 @@ public class ExplorerManager {
     *     failed to store
     */
    public void acquireTileBlocking(int row, int col) throws Exception {
-      if (!exploring_ || acquisitionExecutor_ == null) {
+      final ExecutorService session = acquisitionExecutor_;
+      if (!exploring_ || session == null) {
          throw new IllegalStateException("Explorer: no active session; call startExplore() "
                + "(or open the Explorer window) first.");
       }
@@ -1497,7 +1823,8 @@ public class ExplorerManager {
       }
 
       acquisitionInterrupted_ = false;
-      int batchCount = pendingBatches_.incrementAndGet();
+      final AtomicInteger batches = pendingBatches_;
+      int batchCount = batches.incrementAndGet();
       try {
          runOnEdt(() -> {
             if (batchCount == 1) {
@@ -1508,8 +1835,18 @@ public class ExplorerManager {
             redrawOverlay();
          });
 
-         Future<CompletableFuture<Boolean>> future = acquisitionExecutor_.submit(
-               () -> moveStageAndAcquireTile(row, col));
+         Future<CompletableFuture<Boolean>> future;
+         try {
+            future = session.submit(() -> {
+               if (session.isShutdown()) {
+                  throw new IOException(
+                        "Explorer: session stopped before the tile was acquired");
+               }
+               return moveStageAndAcquireTile(row, col);
+            });
+         } catch (RejectedExecutionException e) {
+            throw new IOException("Explorer: session stopped before the tile was acquired");
+         }
          CompletableFuture<Boolean> stored;
          try {
             stored = future.get();
@@ -1522,7 +1859,7 @@ public class ExplorerManager {
                     + row + ", col=" + col);
          }
       } finally {
-         if (pendingBatches_.decrementAndGet() == 0) {
+         if (batches.decrementAndGet() == 0) {
             runOnEdt(() -> {
                dataSource_.setAcquisitionInProgress(false);
                frame_.setAcquisitionInProgress(false);
@@ -1630,8 +1967,22 @@ public class ExplorerManager {
             sb.useFrames(true).numFrames(1).intervalMs(0);
          }
 
-         Datastore testStore = studio_.acquisitions().runAcquisitionWithSettings(
-                 sb.build(), true);
+         // The flag tells a closing session that there is an acquisition to halt.
+         Datastore testStore = null;
+         boolean started = false;
+         tileAcquisitionRunning_ = true;
+         try {
+            if (exploring_) {
+               started = true;
+               testStore = studio_.acquisitions().runAcquisitionWithSettings(sb.build(), true);
+            }
+         } finally {
+            tileAcquisitionRunning_ = false;
+         }
+
+         if (!exploring_) {
+            return started ? abandonTile(testStore) : CompletableFuture.completedFuture(false);
+         }
 
          if (testStore == null) {
             studio_.logs().showError("Explorer: test acquisition failed at row="
@@ -1653,10 +2004,34 @@ public class ExplorerManager {
             Coords firstCoords = coords.iterator().next();
             Image firstImage = testStore.getImage(firstCoords);
             if (firstImage != null) {
-               tileWidth_ = firstImage.getWidth();
-               tileHeight_ = firstImage.getHeight();
+               // The Image Flipper has already transformed the pixels; fold its operator into
+               // the orientation so the canvas still has the lowest stage X/Y at the top-left.
+               boolean placementChanged = false;
+               if (!flipperInPipeline_) {
+                  PropertyMap userData = firstImage.getMetadata().getUserData();
+                  if (userData != null
+                        && userData.containsInteger("ImageFlipper-Rotation")
+                        && userData.containsString("ImageFlipper-Mirror")) {
+                     final int flipRot = userData.getInteger("ImageFlipper-Rotation", 0);
+                     final boolean flipMirror = "On".equals(
+                           userData.getString("ImageFlipper-Mirror", "Off"));
+                     flipperInPipeline_ = true;
+                     final int prevRot = placementRotation_;
+                     final boolean prevMirror = placementMirror_;
+                     resolveOrientation(flipRot, flipMirror);
+                     placementChanged = prevRot != placementRotation_
+                           || prevMirror != placementMirror_;
+                     studio_.logs().logMessage("Explorer: Image Flipper detected (rot="
+                           + flipRot + ", mirror=" + flipMirror + ")");
+                  }
+               }
+               // Stored tiles are the pipeline output after Explorer's own orientation step.
+               boolean tileSwap = sessionCorrectionRotation_ % 180 != 0;
+               tileWidth_ = tileSwap ? firstImage.getHeight() : firstImage.getWidth();
+               tileHeight_ = tileSwap ? firstImage.getWidth() : firstImage.getHeight();
                dataSource_.setTileDimensions(tileWidth_, tileHeight_);
-               if (vesselOutlinePending_) {
+               if (vesselOutlinePending_
+                     || (placementChanged && dataSource_.getVesselAreaPx() != null)) {
                   updateVesselOutline();
                }
                // Tile dimensions are now known, so stageToPixel() works: show the position list.
@@ -1673,52 +2048,6 @@ public class ExplorerManager {
                   summaryMetadata.put("Height", tileHeight_);
                } catch (Exception e) {
                   studio_.logs().logError(e, "Explorer: failed to update overlap metadata");
-               }
-
-               // Issue 2: detect Image Flipper in the pipeline from first-image metadata.
-               // If detected, override canvas affines with the Flipper's correction so that
-               // stageToPixel() and moveStageToPixelPosition() map to the correct canvas
-               // coordinates (the Flipper has already corrected the pixel data).
-               if (!flipperInPipeline_) {
-                  PropertyMap userData = firstImage.getMetadata().getUserData();
-                  if (userData != null
-                        && userData.containsInteger("ImageFlipper-Rotation")
-                        && userData.containsString("ImageFlipper-Mirror")) {
-                     final int flipRot = userData.getInteger("ImageFlipper-Rotation", 0);
-                     final boolean flipMirror = "On".equals(
-                           userData.getString("ImageFlipper-Mirror", "Off"));
-                     flipperInPipeline_ = true;
-                     // Restart from the raw (pre-camera-correction) affines so the
-                     // Flipper's correction does not compound with the camera correction.
-                     pixelSizeAffine_ = rawPixelSizeAffine_ != null
-                           ? new AffineTransform(rawPixelSizeAffine_) : null;
-                     pixelSizeAffineInverse_ = null;
-                     initialPixelSizeAffine_ = rawInitialPixelSizeAffine_ != null
-                           ? new AffineTransform(rawInitialPixelSizeAffine_) : null;
-                     initialPixelSizeAffineInverse_ = null;
-                     if (pixelSizeAffine_ != null) {
-                        try {
-                           pixelSizeAffineInverse_ = pixelSizeAffine_.createInverse();
-                        } catch (NoninvertibleTransformException ignored) {
-                           pixelSizeAffine_ = null;
-                        }
-                     }
-                     if (initialPixelSizeAffine_ != null) {
-                        try {
-                           initialPixelSizeAffineInverse_ = initialPixelSizeAffine_.createInverse();
-                        } catch (NoninvertibleTransformException ignored) {
-                           initialPixelSizeAffine_ = null;
-                        }
-                     }
-                     sessionCorrectionRotation_ = flipRot;
-                     sessionCorrectionMirror_   = flipMirror;
-                     if (flipRot != 0 || flipMirror) {
-                        applyOrientationCorrectionToAffines(flipRot, flipMirror);
-                     }
-                     studio_.logs().logMessage("Explorer: Image Flipper detected (rot="
-                           + flipRot + ", mirror=" + flipMirror
-                           + "); canvas affine adjusted");
-                  }
                }
             }
          }
@@ -1759,10 +2088,7 @@ public class ExplorerManager {
             if (img == null) {
                continue;
             }
-            // Issue 1: apply pixel correction when the Flipper is not in the pipeline.
-            // The Flipper (Issue 2) has already corrected images when flipperInPipeline_ is true.
-            if (!flipperInPipeline_
-                  && (sessionCorrectionMirror_ || sessionCorrectionRotation_ != 0)) {
+            if (sessionCorrectionMirror_ || sessionCorrectionRotation_ != 0) {
                try {
                   Object[] result = ImageTransformUtils.transformPixels(
                         img.getRawPixels(), img.getWidth(), img.getHeight(),
@@ -1771,7 +2097,7 @@ public class ExplorerManager {
                   img = studio_.data().createImage(
                         result[0], (Integer) result[1], (Integer) result[2],
                         img.getBytesPerPixel(), img.getNumComponents(),
-                        img.getCoords(), img.getMetadata());
+                        img.getCoords(), orientedMetadata(img.getMetadata()));
                } catch (Exception e) {
                   studio_.logs().logError(e, "Explorer: pixel orientation correction failed");
                }
@@ -1833,6 +2159,10 @@ public class ExplorerManager {
          return result;
 
       } catch (Exception e) {
+         if (!exploring_) {
+            // Failures of a tile that was cut short by closing the session are expected.
+            return CompletableFuture.completedFuture(false);
+         }
          studio_.logs().logError(e,
                   "Explorer: error acquiring tile at row=" + row + ", col=" + col);
          if (!tileAcquisitionErrorShown_) {
@@ -1852,6 +2182,9 @@ public class ExplorerManager {
                                  List<Image> storedImages) {
       // Snapshot every field this task touches: stopExplore() nulls them from another
       // thread, and its shutdownNow() only interrupts this task, it does not wait for it.
+      if (!exploring_) {
+         return;
+      }
       final TiledDataViewerDataViewerAPI viewerRef = mm2Viewer_;
       final TiledDataViewerDataProviderAPI providerRef = mm2DataProvider_;
       final ExplorerDataSource dataSourceRef = dataSource_;
@@ -1920,6 +2253,58 @@ public class ExplorerManager {
          this.image = image;
          this.axes = axes;
          this.write = write;
+      }
+   }
+
+   /**
+    * Ends a tile whose acquisition was cut short because the session closed. Closing wakes this
+    * thread while the engine may still be delivering images, and freezing the store under it
+    * makes the engine throw, so the engine is stopped and waited for first.
+    *
+    * @param testStore the (possibly incomplete) result of the acquisition, or null
+    */
+   private CompletableFuture<Boolean> abandonTile(Datastore testStore) {
+      studio_.acquisitions().abortAcquisition();
+      boolean interrupted = Thread.interrupted();
+      final long deadline = System.currentTimeMillis() + TILE_ABANDON_TIMEOUT_MS;
+      while (studio_.acquisitions().isAcquisitionRunning()
+            && System.currentTimeMillis() < deadline) {
+         try {
+            Thread.sleep(50);
+         } catch (InterruptedException e) {
+            interrupted = true;
+         }
+      }
+      awaitEngineIdle();
+      if (testStore != null) {
+         freezeAndClose(testStore);
+      }
+      if (interrupted) {
+         Thread.currentThread().interrupt();
+      }
+      return CompletableFuture.completedFuture(false);
+   }
+
+   /**
+    * An aborted acquisition reports itself finished while the engine still works through the
+    * events it had queued; MM unloading the devices under those makes them fail. The engine
+    * keeps the acquisition listed until it has gone through all of them.
+    */
+   private void awaitEngineIdle() {
+      final long deadline = System.currentTimeMillis() + ENGINE_IDLE_TIMEOUT_MS;
+      try {
+         while (AcquisitionAPI.anyAcquisitionsRunning()) {
+            if (System.currentTimeMillis() > deadline) {
+               studio_.logs().logMessage("Explorer: the acquisition engine was still busy "
+                     + "after " + ENGINE_IDLE_TIMEOUT_MS + " ms");
+               return;
+            }
+            Thread.sleep(50);
+         }
+         // The engine's final event may still be executing when the listing clears.
+         Thread.sleep(ENGINE_SETTLE_MS);
+      } catch (InterruptedException e) {
+         Thread.currentThread().interrupt();
       }
    }
 
@@ -2152,10 +2537,10 @@ public class ExplorerManager {
          camPixelDeltaY = stageOffsetY / initialPixelSizeUm_;
       }
       // Scale from camera-pixel space to canvas (pipeline-output) pixel space.
-      double pipelineScaleX = (tw > 0 && initialCameraWidth_  > 0)
-            ? (double) tw / initialCameraWidth_  : 1.0;
-      double pipelineScaleY = (th > 0 && initialCameraHeight_ > 0)
-            ? (double) th / initialCameraHeight_ : 1.0;
+      final int camW = canvasInitialCameraWidth();
+      final int camH = canvasInitialCameraHeight();
+      double pipelineScaleX = (tw > 0 && camW > 0) ? (double) tw / camW : 1.0;
+      double pipelineScaleY = (th > 0 && camH > 0) ? (double) th / camH : 1.0;
       double pixelX = camPixelDeltaX * pipelineScaleX + effectiveTileWidth  / 2.0;
       double pixelY = camPixelDeltaY * pipelineScaleY + effectiveTileHeight / 2.0;
       return new Point2D.Double(pixelX, pixelY);
@@ -2241,13 +2626,19 @@ public class ExplorerManager {
     * Moves the stage so that the given pixel position becomes the center of the FOV.
     */
    public void moveStageToPixelPosition(double pixelX, double pixelY) {
-      if (!exploring_ || acquisitionExecutor_ == null) {
+      final ExecutorService session = acquisitionExecutor_;
+      if (!exploring_ || session == null) {
          return;
       }
-      acquisitionExecutor_.submit(() -> {
+      // A second window must not move the stage under the session that is acquiring tiles.
+      final ExplorerManager main = frame_.getExplorerManager();
+      if (main != this && main != null && main.isAcquiring()) {
+         return;
+      }
+      submitUnlessClosed(session, () -> {
          try {
             Point2D.Double target = pixelToStageSessionFrame(pixelX, pixelY);
-            if (target == null) {
+            if (target == null || session.isShutdown()) {
                return;
             }
             studio_.core().setXYPosition(target.x, target.y);
@@ -2265,8 +2656,8 @@ public class ExplorerManager {
     * objective. Returns null if the conversion is not possible (no tile dimensions yet).
     */
    private Point2D.Double pixelToStageSessionFrame(double pixelX, double pixelY) {
-      int tw = dataSource_ != null ? dataSource_.getTileWidth() : cameraWidth_;
-      int th = dataSource_ != null ? dataSource_.getTileHeight() : cameraHeight_;
+      int tw = dataSource_ != null ? dataSource_.getTileWidth() : canvasCameraWidth();
+      int th = dataSource_ != null ? dataSource_.getTileHeight() : canvasCameraHeight();
       if (tw <= 0 || th <= 0) {
          return null;
       }
@@ -2278,10 +2669,10 @@ public class ExplorerManager {
       double offsetPixelX = pixelX - effectiveTileWidth / 2.0;
       double offsetPixelY = pixelY - effectiveTileHeight / 2.0;
 
-      double pipelineScaleX = (tw > 0 && initialCameraWidth_  > 0)
-            ? (double) initialCameraWidth_  / tw : 1.0;
-      double pipelineScaleY = (th > 0 && initialCameraHeight_ > 0)
-            ? (double) initialCameraHeight_ / th : 1.0;
+      final int camW = canvasInitialCameraWidth();
+      final int camH = canvasInitialCameraHeight();
+      double pipelineScaleX = (tw > 0 && camW > 0) ? (double) camW / tw : 1.0;
+      double pipelineScaleY = (th > 0 && camH > 0) ? (double) camH / th : 1.0;
 
       double targetX;
       double targetY;
@@ -2367,16 +2758,21 @@ public class ExplorerManager {
     * no usable ROI.
     */
    public void updatePositionPreview(boolean withinVesselOnly) {
+      positionPreview_ = null;
       if (dataSource_ == null || !exploring_ || loadedData_ || !hasPositionRoi()) {
          if (dataSource_ != null) {
             dataSource_.setGeneratedPositionCenters(null);
             redrawOverlay();
          }
-         frame_.setGenerateEnabled(false);
+         if (!viewerOnly_) {
+            frame_.setGenerateEnabled(false);
+         }
+         updateRefineZMap();
          return;
       }
       try {
          PositionGridResult preview = computePositionGrid(withinVesselOnly);
+         positionPreview_ = preview;
          dataSource_.setGeneratedPositionCenters(preview.centersPx);
          redrawOverlay();
          String status = preview.posList.getNumberOfPositions() + " positions ("
@@ -2392,6 +2788,7 @@ public class ExplorerManager {
          frame_.setPositionStatus(ex.getMessage());
          frame_.setGenerateEnabled(false);
       }
+      updateRefineZMap();
    }
 
    /**
@@ -2742,7 +3139,8 @@ public class ExplorerManager {
                studio_.core().getPixelSizeAffine(true));
          double affinePixelSize = AffineUtils.deducePixelSize(at);
          if (affinePixelSize > 0.0) {
-            pixToStage = at;
+            // Canvas orientation, so grid row/col 0 is the lowest stage X/Y like on screen.
+            pixToStage = orientAffine(at);
             // Rescale the affine's vectors from its (possibly stale) pixel size to the current one
             // so directions are preserved but magnitudes match getPixelSizeUm().
             affineScale = livePixelSizeUm / affinePixelSize;
@@ -2751,8 +3149,12 @@ public class ExplorerManager {
          // No affine configured -- scalar fallback below.
       }
 
-      int tileW = (int) studio_.core().getImageWidth();
-      int tileH = (int) studio_.core().getImageHeight();
+      // Camera image size along the canvas axes, matching the oriented affine above.
+      final boolean swapAxes = canvasSwapsCameraAxes();
+      int rawW = (int) studio_.core().getImageWidth();
+      int rawH = (int) studio_.core().getImageHeight();
+      int tileW = swapAxes ? rawH : rawW;
+      int tileH = swapAxes ? rawW : rawH;
       if (tileW <= 0 || tileH <= 0) {
          throw new Exception("Cannot create positions: camera image size unavailable.");
       }
@@ -2882,8 +3284,8 @@ public class ExplorerManager {
       final int thCanvas = dataSource_ != null ? dataSource_.getTileHeight() : -1;
       if (twCanvas > 0 && thCanvas > 0 && initialCameraWidth_ > 0 && initialCameraHeight_ > 0) {
          final double ratio = getPixelSizeRatio();
-         final double widthScale  = (double) tileW / initialCameraWidth_;
-         final double heightScale = (double) tileH / initialCameraHeight_;
+         final double widthScale  = (double) tileW / canvasInitialCameraWidth();
+         final double heightScale = (double) tileH / canvasInitialCameraHeight();
          final int ovCanvasX = (int) Math.round(twCanvas * overlapPercentage_ / 100.0);
          final int ovCanvasY = (int) Math.round(thCanvas * overlapPercentage_ / 100.0);
          fovPxW = (twCanvas - ovCanvasX) * ratio * widthScale;
@@ -2987,18 +3389,8 @@ public class ExplorerManager {
          }
          if (haveRefineZ) {
             // Per-well generator when this tile has a well and that well was refined, else global.
-            java.util.Map<String, ZGenerator> gens = zGenGlobal;
-            if (t.well != null) {
-               long wkey = ((long) t.well[0] << 32) | (t.well[1] & 0xffffffffL);
-               java.util.Map<String, ZGenerator> perWell = zGenByWell.get(wkey);
-               if (perWell == null) {
-                  perWell = buildZGenerators(t.well);
-                  zGenByWell.put(wkey, perWell);
-               }
-               if (!perWell.isEmpty()) {
-                  gens = perWell;
-               }
-            }
+            java.util.Map<String, ZGenerator> gens =
+                  zGeneratorsForTile(t, zGenGlobal, zGenByWell);
             String defaultZ = null;
             for (String zStage : refinedZStages) {
                ZGenerator gen = gens.get(zStage);
@@ -3215,16 +3607,136 @@ public class ExplorerManager {
       }
       refineZFrame_.setVisible(true);
       refineZFrame_.toFront();
+      if (refineZFrame_.isShowMapSelected()) {
+         setRefineZMapVisible(true);
+      }
    }
 
    /** Called by the Refine Z window when it is disposed. */
    public void onRefineZFrameClosed(RefineZFrame frame) {
       if (refineZFrame_ == frame) {
          refineZFrame_ = null;
+         if (refineZMapFrame_ != null) {
+            refineZMapFrame_.dispose();
+            refineZMapFrame_ = null;
+         }
       }
       if (dataSource_ != null) {
          dataSource_.setRefineZActive(false);
       }
+   }
+
+   /** Shows or hides the colour-coded Z map that accompanies the Refine Z window. */
+   public void setRefineZMapVisible(boolean visible) {
+      if (!visible) {
+         if (refineZMapFrame_ != null) {
+            refineZMapFrame_.setVisible(false);
+         }
+         return;
+      }
+      if (refineZFrame_ == null) {
+         return;
+      }
+      if (refineZMapFrame_ == null) {
+         refineZMapFrame_ = new RefineZMapFrame(this, refineZFrame_);
+      }
+      refineZMapFrame_.setVisible(true);
+      updateRefineZMap();
+   }
+
+   /** Called by the Z map window when the user closes it with its title-bar button. */
+   void onRefineZMapClosedByUser() {
+      if (refineZFrame_ != null) {
+         refineZFrame_.onMapClosedByUser();
+      }
+   }
+
+   /**
+    * Sends the previewed positions, with the Z each would receive, to the Z map window. Does
+    * nothing when that window is not showing.
+    */
+   private void updateRefineZMap() {
+      final RefineZMapFrame map = refineZMapFrame_;
+      if (map == null || !map.isVisible() || dataSource_ == null) {
+         return;
+      }
+      final List<String> zStages = getCheckedZStages();
+      final boolean havePoints = hasRefineZPoints();
+      List<RefineZMapFrame.Cell> cells = new ArrayList<>();
+      // Uses the cached preview: recomputing the grid reads the stages, which would block the
+      // EDT while an automatic Refine-Z run is moving them.
+      final PositionGridResult preview = positionPreview_;
+      if (preview != null) {
+         final Map<String, ZGenerator> global = havePoints
+               ? buildZGenerators(null) : java.util.Collections.emptyMap();
+         final Map<Long, Map<String, ZGenerator>> byWell = new HashMap<>();
+         for (int i = 0; i < preview.tiles.size(); i++) {
+            Tile t = preview.tiles.get(i);
+            Point2D.Double px = stageToPixel(t.stageX, t.stageY);
+            if (px == null) {
+               continue;
+            }
+            Map<String, ZGenerator> gens = havePoints
+                  ? zGeneratorsForTile(t, global, byWell) : global;
+            double[] z = new double[zStages.size()];
+            for (int s = 0; s < z.length; s++) {
+               ZGenerator gen = gens.get(zStages.get(s));
+               z[s] = gen != null ? gen.getZ(t.stageX, t.stageY, zStages.get(s)) : Double.NaN;
+            }
+            String label = i < preview.posList.getNumberOfPositions()
+                  ? preview.posList.getPosition(i).getLabel() : null;
+            cells.add(new RefineZMapFrame.Cell(px.x, px.y, label, z));
+         }
+      }
+      List<RefineZMapFrame.Marker> markers = new ArrayList<>();
+      synchronized (refineZPoints_) {
+         for (RefineZPoint p : refineZPoints_) {
+            Point2D.Double px = stageToPixel(p.stageX, p.stageY);
+            if (px == null) {
+               continue;
+            }
+            double[] z = new double[zStages.size()];
+            for (int s = 0; s < z.length; s++) {
+               Double v = p.z.get(zStages.get(s));
+               z[s] = v != null ? v : Double.NaN;
+            }
+            markers.add(new RefineZMapFrame.Marker(px.x, px.y, z));
+         }
+      }
+      double[] fov = fovCanvasPx();
+      map.setData(zStages, fov[0], fov[1], cells, markers);
+   }
+
+   /**
+    * Returns the Z generators that decide a tile's Z: those of the tile's own well when that
+    * well has reference points, else the global ones. Per-well generators are cached in byWell.
+    */
+   private Map<String, ZGenerator> zGeneratorsForTile(Tile t, Map<String, ZGenerator> global,
+         Map<Long, Map<String, ZGenerator>> byWell) {
+      if (t.well == null) {
+         return global;
+      }
+      long wkey = ((long) t.well[0] << 32) | (t.well[1] & 0xffffffffL);
+      Map<String, ZGenerator> perWell = byWell.get(wkey);
+      if (perWell == null) {
+         perWell = buildZGenerators(t.well);
+         byWell.put(wkey, perWell);
+      }
+      return perWell.isEmpty() ? global : perWell;
+   }
+
+   /** Returns the current field of view as {width, height} in session-frame canvas pixels. */
+   private double[] fovCanvasPx() {
+      int tw = dataSource_.getTileWidth();
+      int th = dataSource_.getTileHeight();
+      double ratio = getPixelSizeRatio();
+      double widthScale  = canvasInitialCameraWidth()  > 0
+            ? (double) canvasCameraWidth()  / canvasInitialCameraWidth()  : 1.0;
+      double heightScale = canvasInitialCameraHeight() > 0
+            ? (double) canvasCameraHeight() / canvasInitialCameraHeight() : 1.0;
+      int ovX = (int) Math.round(tw * overlapPercentage_ / 100.0);
+      int ovY = (int) Math.round(th * overlapPercentage_ / 100.0);
+      return new double[] {(tw - ovX) * ratio * widthScale, (th - ovY) * ratio * heightScale};
    }
 
    /** True while the Refine Z window is open. */
@@ -3268,6 +3780,7 @@ public class ExplorerManager {
    public void setRefineZMethod(ZGenerator.Type method) {
       if (method != null) {
          refineZMethod_ = method;
+         updateRefineZMap();
       }
    }
 
@@ -3377,6 +3890,7 @@ public class ExplorerManager {
       }
       dataSource_.setRefineZMarkers(markers);
       redrawOverlay();
+      updateRefineZMap();
    }
 
    /**
@@ -3392,15 +3906,9 @@ public class ExplorerManager {
       int th = dataSource_.getTileHeight();
       java.util.List<ExplorerDataSource.RefineZThumb> thumbs = new java.util.ArrayList<>();
       if (tw > 0 && th > 0) {
-         double ratio = getPixelSizeRatio();
-         double widthScale  = initialCameraWidth_  > 0
-               ? (double) cameraWidth_  / initialCameraWidth_  : 1.0;
-         double heightScale = initialCameraHeight_ > 0
-               ? (double) cameraHeight_ / initialCameraHeight_ : 1.0;
-         int ovX = (int) Math.round(tw * overlapPercentage_ / 100.0);
-         int ovY = (int) Math.round(th * overlapPercentage_ / 100.0);
-         double fovW = (tw - ovX) * ratio * widthScale;
-         double fovH = (th - ovY) * ratio * heightScale;
+         double[] fov = fovCanvasPx();
+         double fovW = fov[0];
+         double fovH = fov[1];
          synchronized (refineZPoints_) {
             for (RefineZPoint p : refineZPoints_) {
                if (p.thumb == null) {
@@ -3430,10 +3938,8 @@ public class ExplorerManager {
          Object pixels = img.getRawPixels();
          int w = img.getWidth();
          int h = img.getHeight();
-         // Apply the same camera orientation correction (mirror + rotation) the canvas applies to
-         // acquired tiles, so thumbnails match the main images. Skip if the Flipper already did it.
-         if (!flipperInPipeline_
-               && (sessionCorrectionMirror_ || sessionCorrectionRotation_ != 0)) {
+         // Same orientation correction as acquired tiles, so thumbnails match the main images.
+         if (sessionCorrectionMirror_ || sessionCorrectionRotation_ != 0) {
             Object[] result = ImageTransformUtils.transformPixels(
                   pixels, w, h, img.getBytesPerPixel(),
                   sessionCorrectionMirror_, sessionCorrectionRotation_);
@@ -3671,8 +4177,12 @@ public class ExplorerManager {
          pushRefineZMarkers();
          setRefineZStatus("Set Z (" + refineZPointCount() + " points).");
          // Snap the in-focus image off the EDT, then push thumbnails on the EDT.
-         if (acquisitionExecutor_ != null) {
-            acquisitionExecutor_.submit(() -> {
+         final ExecutorService session = acquisitionExecutor_;
+         if (session != null) {
+            submitUnlessClosed(session, () -> {
+               if (session.isShutdown()) {
+                  return;
+               }
                rp.thumb = grabRefineZThumbnail();
                SwingUtilities.invokeLater(this::pushRefineZThumbnails);
             });
@@ -3879,7 +4389,7 @@ public class ExplorerManager {
             smb.zStepUm(settings.sliceZStepUm());
          }
          DefaultSummaryMetadata sm = (DefaultSummaryMetadata) smb.build();
-         // PixelType has no builder method — inject directly into the PropertyMap
+         // PixelType has no builder method - inject directly into the PropertyMap
          return DefaultSummaryMetadata.fromPropertyMap(
                sm.toPropertyMap().copyBuilder()
                      .putString("PixelType",
@@ -4313,10 +4823,11 @@ public class ExplorerManager {
 
    private double computePxPerUm() {
       int tw = dataSource_ != null ? dataSource_.getTileWidth() : -1;
-      if (tw <= 0 || initialCameraWidth_ <= 0 || initialPixelSizeUm_ <= 0) {
+      int camW = canvasInitialCameraWidth();
+      if (tw <= 0 || camW <= 0 || initialPixelSizeUm_ <= 0) {
          return -1;
       }
-      return ((double) tw / initialCameraWidth_) / initialPixelSizeUm_;
+      return ((double) tw / camW) / initialPixelSizeUm_;
    }
 
    private void zoomToVessel(double tlX, double tlY, double widthPx, double heightPx) {
